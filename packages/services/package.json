@@ -67,6 +67,7 @@
     "@recallnet/db": "workspace:*",
     "@recallnet/rewards": "workspace:*",
     "@recallnet/staking-contracts": "workspace:*",
+    "@siebly/hyperliquid-api": "1.2.0",
     "@solana/web3.js": "^1.98.4",
     "alchemy-sdk": "3.6.5",
     "axios": "^1.6.0",

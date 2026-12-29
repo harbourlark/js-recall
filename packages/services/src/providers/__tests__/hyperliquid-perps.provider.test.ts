@@ -1,4 +1,8 @@
-import axios, { AxiosError, AxiosInstance } from "axios";
+import type {
+  RestClientNetworkOptions,
+  RestClientOptions,
+} from "@siebly/hyperliquid-api";
+import { AxiosError } from "axios";
 import { Logger } from "pino";
 import {
   MockedFunction,
@@ -13,21 +17,62 @@ import { MockProxy, mock } from "vitest-mock-extended";
 
 import { HyperliquidPerpsProvider } from "../perps/hyperliquid-perps.provider.js";
 
-// Mock axios
-vi.mock("axios");
+type MockTransport = {
+  post: MockedFunction<
+    (url: string, body: Record<string, unknown>) => Promise<{ data: unknown }>
+  >;
+};
+
+interface ClientConfiguration {
+  options?: RestClientOptions;
+  networkOptions?: RestClientNetworkOptions;
+}
+
+const transport = vi.hoisted(() => {
+  const state: {
+    current?: MockTransport;
+    configurations: ClientConfiguration[];
+  } = { configurations: [] };
+  return state;
+});
+
+// Run the real SDK through an adapter that supplies the test responses.
+vi.mock("@siebly/hyperliquid-api", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@siebly/hyperliquid-api")>();
+  class RestClient extends actual.RestClient {
+    constructor(
+      options?: RestClientOptions,
+      networkOptions?: RestClientNetworkOptions,
+    ) {
+      transport.configurations.push({ options, networkOptions });
+      super(options, {
+        ...networkOptions,
+        adapter: async (config) => {
+          if (!transport.current)
+            throw new Error("Transport is not configured");
+          const body: Record<string, unknown> = JSON.parse(String(config.data));
+          const result = await transport.current.post(config.url ?? "", body);
+          return {
+            data: result.data,
+            status: 200,
+            statusText: "OK",
+            headers: {},
+            config,
+          };
+        },
+      });
+    }
+  }
+  return { ...actual, RestClient };
+});
 
 // Mock logger for the constructor
 const mockLogger: MockProxy<Logger> = mock<Logger>();
 
-// Type for mocking axios instance
-type MockAxiosInstance = {
-  post: MockedFunction<AxiosInstance["post"]>;
-  defaults: { baseURL: string };
-};
-
 describe("HyperliquidPerpsProvider", () => {
   let provider: HyperliquidPerpsProvider;
-  let mockAxiosInstance: MockAxiosInstance;
+  let mockAxiosInstance: MockTransport;
 
   // Sample test data based on actual Hyperliquid API responses
   const sampleClearinghouseState = {
@@ -284,18 +329,11 @@ describe("HyperliquidPerpsProvider", () => {
     // Reset all mocks
     vi.clearAllMocks();
 
-    // Mock axios.create to return a mock instance
     mockAxiosInstance = {
-      post: vi.fn() as MockedFunction<AxiosInstance["post"]>,
-      defaults: { baseURL: "" },
+      post: vi.fn<MockTransport["post"]>(),
     };
-
-    vi.mocked(axios.create).mockReturnValue(
-      mockAxiosInstance as unknown as AxiosInstance,
-    );
-
-    // By default, isAxiosError returns false
-    vi.mocked(axios.isAxiosError).mockReturnValue(false);
+    transport.current = mockAxiosInstance;
+    transport.configurations = [];
 
     // Create provider instance
     provider = new HyperliquidPerpsProvider(mockLogger);
@@ -307,24 +345,31 @@ describe("HyperliquidPerpsProvider", () => {
 
   describe("constructor", () => {
     it("should initialize with default URL", () => {
-      expect(axios.create).toHaveBeenCalledWith({
-        baseURL: "https://api.hyperliquid.xyz",
-        timeout: 30000,
-        headers: {
-          "Content-Type": "application/json",
+      expect(transport.configurations[0]).toEqual({
+        options: {},
+        networkOptions: {
+          timeout: 30000,
+          headers: {
+            "Content-Type": "application/json",
+          },
         },
       });
+      expect(mockLogger.debug).toHaveBeenCalledWith(
+        "[HyperliquidProvider] Initialized with base URL: https://api.hyperliquid.xyz",
+      );
     });
 
     it("should initialize with custom URL when provided", () => {
       const customUrl = "https://api.hyperliquid-testnet.xyz";
       new HyperliquidPerpsProvider(mockLogger, customUrl);
 
-      expect(axios.create).toHaveBeenCalledWith({
-        baseURL: customUrl,
-        timeout: 30000,
-        headers: {
-          "Content-Type": "application/json",
+      expect(transport.configurations[1]).toEqual({
+        options: { baseUrl: customUrl },
+        networkOptions: {
+          timeout: 30000,
+          headers: {
+            "Content-Type": "application/json",
+          },
         },
       });
     });
@@ -534,7 +579,7 @@ describe("HyperliquidPerpsProvider", () => {
     });
 
     it("should not retry on 4xx errors", async () => {
-      const error = new Error("Bad request") as AxiosError;
+      const error = new AxiosError("Bad request", AxiosError.ERR_BAD_REQUEST);
       error.response = {
         status: 400,
         data: { error: "Invalid user address" },
@@ -542,12 +587,9 @@ describe("HyperliquidPerpsProvider", () => {
         headers: {},
         config: undefined as never,
       };
-      error.isAxiosError = true;
-
-      vi.mocked(axios.isAxiosError).mockImplementation((err) => err === error);
       mockAxiosInstance.post.mockRejectedValueOnce(error);
 
-      await expect(provider.getAccountSummary("0xinvalid")).rejects.toThrow();
+      await expect(provider.getAccountSummary("0xinvalid")).rejects.toBe(error);
       expect(mockAxiosInstance.post).toHaveBeenCalledTimes(1);
     });
 

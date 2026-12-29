@@ -1,4 +1,12 @@
-import axios, { AxiosInstance } from "axios";
+import {
+  HyperliquidApiError,
+  type PerpAccountSummaryResponse,
+  type PerpPosition,
+  RestClient,
+  type UserFill,
+  type UserNonFundingLedgerUpdate,
+} from "@siebly/hyperliquid-api";
+import axios from "axios";
 import crypto from "crypto";
 import { Decimal } from "decimal.js";
 import { Logger } from "pino";
@@ -16,105 +24,26 @@ import {
   Transfer,
 } from "../../types/perps.js";
 
-/**
- * Hyperliquid API response types
- */
-interface HyperliquidClearinghouseState {
-  assetPositions: Array<{
-    position: {
-      coin: string;
-      szi: string;
-      entryPx: string;
-      leverage: {
-        type: "isolated" | "cross";
-        value: number;
-      };
-      marginUsed: string;
-      maxLeverage: number;
-      liquidationPx: string | null;
-      positionValue: string;
-      returnOnEquity: string;
-      unrealizedPnl: string;
-      cumFunding: {
-        allTime: string;
-        sinceOpen: string;
-        sinceChange: string;
-      };
-    };
-    type: "oneWay";
-  }>;
-  marginSummary: {
-    accountValue: string;
-    totalMarginUsed: string;
-    totalNtlPos: string;
-    totalRawUsd: string;
-  };
-  crossMarginSummary: {
-    accountValue: string;
-    totalMarginUsed: string;
-    totalNtlPos: string;
-    totalRawUsd: string;
-  };
-  crossMaintenanceMarginUsed: string;
-  withdrawable: string;
-  time: number;
+// Preserve support for token-denominated deposit and withdrawal responses.
+function hasTokenTransfer(
+  delta: UserNonFundingLedgerUpdate["delta"],
+): delta is UserNonFundingLedgerUpdate["delta"] & {
+  amount: string;
+  token: string;
+} {
+  return (
+    "amount" in delta &&
+    delta.amount !== undefined &&
+    "token" in delta &&
+    delta.token !== undefined
+  );
 }
 
-interface HyperliquidUserFill {
-  coin: string;
-  px: string;
-  sz: string;
-  side: "B" | "A";
-  time: number;
-  startPosition: string;
-  dir: string;
-  closedPnl: string;
-  hash: string;
-  oid: number;
-  crossed: boolean;
-  fee: string;
-  tid: number;
-  feeToken: string;
-  builderFee: string | null; // Always present, null if 0
-  cloid: string | null;
-  twapId?: string | null;
-}
-
-interface HyperliquidLedgerUpdate {
-  time: number;
-  hash: string;
-  delta: {
-    type:
-      | "deposit"
-      | "withdraw"
-      | "subAccountTransfer"
-      | "liquidation"
-      | "vaultCreate"
-      | "vaultDisbursement";
-    // Either usdc (for USDC) or amount + token (for other assets)
-    usdc?: string; // For USDC transactions
-    amount?: string; // For non-USDC assets
-    token?: string; // Asset name when amount is used (e.g., "BTC", "ETH", "SOL")
-    user?: string; // For transfers: the other party
-    destination?: string; // For transfers: where funds went
-    fee?: string; // Withdrawal fee
-    nonce?: number; // Withdrawal transaction nonce
-    toPerp?: boolean; // SubAccountTransfer: whether transfer is to perp account
-  };
-}
-
-/**
- * API request types for Hyperliquid
- */
-interface HyperliquidApiRequest {
-  type: string;
-  user?: string;
-  startTime?: number;
-  endTime?: number;
-}
-
-interface AllMidsResponse {
-  [coin: string]: string;
+function positionEntryPrice(position: PerpPosition): Decimal {
+  if (position.entryPx === null) {
+    throw new Error("[DecimalError] Invalid argument: null");
+  }
+  return new Decimal(position.entryPx);
 }
 
 /**
@@ -138,8 +67,7 @@ interface AllMidsResponse {
  * - These limitations do NOT affect competition scoring (which uses portfolio value, not positions)
  */
 export class HyperliquidPerpsProvider implements IPerpsDataProvider {
-  private readonly baseUrl: string;
-  private readonly axiosInstance: AxiosInstance;
+  private readonly client: RestClient;
   private readonly logger: Logger;
   private readonly REQUEST_TIMEOUT = 30000; // 30 seconds
   private readonly MAX_RETRIES = 3;
@@ -149,10 +77,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
 
   constructor(logger: Logger, apiUrl?: string) {
     this.logger = logger;
-    this.baseUrl = apiUrl || "https://api.hyperliquid.xyz";
-
-    this.axiosInstance = axios.create({
-      baseURL: this.baseUrl,
+    this.client = new RestClient(apiUrl ? { baseUrl: apiUrl } : {}, {
       timeout: this.REQUEST_TIMEOUT,
       headers: {
         "Content-Type": "application/json",
@@ -179,7 +104,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
     });
 
     this.logger.debug(
-      `[HyperliquidProvider] Initialized with base URL: ${this.baseUrl}`,
+      `[HyperliquidProvider] Initialized with base URL: ${this.client.baseUrl}`,
     );
   }
 
@@ -207,9 +132,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
   async isHealthy(): Promise<boolean> {
     try {
       // Test with a simple allMids request
-      const response = await this.makeRequest<AllMidsResponse>({
-        type: "allMids",
-      });
+      const response = await this.makeRequest(() => this.client.getAllMids());
 
       return (
         response !== null &&
@@ -269,7 +192,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
    * This allows reuse when we already have the clearinghouse state
    */
   private async buildAccountSummaryFromState(
-    clearinghouseState: HyperliquidClearinghouseState,
+    clearinghouseState: PerpAccountSummaryResponse,
     walletAddress: string,
     initialCapital?: number,
   ): Promise<PerpsAccountSummary> {
@@ -421,7 +344,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
    * This allows reuse when we already have the clearinghouse state
    */
   private async buildPositionsFromState(
-    clearinghouseState: HyperliquidClearinghouseState,
+    clearinghouseState: PerpAccountSummaryResponse,
     walletAddress: string,
   ): Promise<PerpsPosition[]> {
     const startTime = Date.now();
@@ -450,7 +373,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
       // Round entry price to nearest dollar to handle minor price variations
       // This helps distinguish between different position entries while avoiding duplicates
       // from minor price fluctuations in the weighted average
-      const entryPriceRounded = Math.round(new Decimal(pos.entryPx).toNumber());
+      const entryPriceRounded = Math.round(positionEntryPrice(pos).toNumber());
       const positionIdentifier = `${walletAddress.toLowerCase()}-${pos.coin}-${isLong ? "long" : "short"}-${entryPriceRounded}`;
 
       // Create a shorter, more readable hash
@@ -473,7 +396,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
         collateralAmount: new Decimal(pos.marginUsed).toNumber(),
 
         // Prices
-        entryPrice: new Decimal(pos.entryPx).toNumber(),
+        entryPrice: positionEntryPrice(pos).toNumber(),
         currentPrice,
         liquidationPrice: pos.liquidationPx
           ? new Decimal(pos.liquidationPx).toNumber()
@@ -568,12 +491,13 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
         `[HyperliquidProvider] Fetching transfers for ${maskedAddress} since ${since.toISOString()}`,
       );
 
-      const response = await this.makeRequest<HyperliquidLedgerUpdate[]>({
-        type: "userNonFundingLedgerUpdates",
-        user: walletAddress,
-        startTime: since.getTime(),
-        endTime: Date.now(),
-      });
+      const response = await this.makeRequest(() =>
+        this.client.getUserNonFundingLedgerUpdates({
+          user: walletAddress,
+          startTime: since.getTime(),
+          endTime: Date.now(),
+        }),
+      );
 
       if (!response || !Array.isArray(response)) {
         return [];
@@ -583,35 +507,33 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
       const transfers: Transfer[] = [];
 
       for (const update of response) {
-        const { type } = update.delta;
+        const delta = update.delta;
+        const type = delta.type;
 
         // Track only deposits and withdrawals (skip subAccountTransfers as they're internal)
-        if (type === "deposit" || type === "withdraw") {
+        if (delta.type === "deposit" || delta.type === "withdraw") {
           // Determine amount and asset based on field presence
           let amount: number;
           let asset: string;
 
-          if (update.delta.usdc !== undefined) {
+          if (delta.usdc !== undefined) {
             // USDC transfer
-            amount = Math.abs(new Decimal(update.delta.usdc).toNumber());
+            amount = Math.abs(new Decimal(delta.usdc).toNumber());
             asset = "USDC";
-          } else if (
-            update.delta.amount !== undefined &&
-            update.delta.token !== undefined
-          ) {
+          } else if (hasTokenTransfer(delta)) {
             // Other asset transfer (BTC, ETH, SOL, etc.)
-            amount = Math.abs(new Decimal(update.delta.amount).toNumber());
-            asset = update.delta.token;
+            amount = Math.abs(new Decimal(delta.amount).toNumber());
+            asset = delta.token;
           } else {
             // Unknown format, skip
             this.logger.warn(
-              `[HyperliquidProvider] Unknown transfer format: ${JSON.stringify(update.delta)}`,
+              `[HyperliquidProvider] Unknown transfer format: ${JSON.stringify(delta)}`,
             );
             continue;
           }
 
           transfers.push({
-            type: type,
+            type: delta.type,
             amount: amount,
             asset: asset,
             from: type === "deposit" ? "external" : walletAddress,
@@ -649,11 +571,12 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
    */
   private async getClearinghouseState(
     walletAddress: string,
-  ): Promise<HyperliquidClearinghouseState> {
-    return this.makeRequest<HyperliquidClearinghouseState>({
-      type: "clearinghouseState",
-      user: walletAddress,
-    });
+  ): Promise<PerpAccountSummaryResponse> {
+    return this.makeRequest(() =>
+      this.client.getPerpAccountSummary({
+        user: walletAddress,
+      }),
+    );
   }
 
   /**
@@ -661,9 +584,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
    */
   private async getMarketPrices(): Promise<Map<string, number>> {
     try {
-      const response = await this.makeRequest<Record<string, string>>({
-        type: "allMids",
-      });
+      const response = await this.makeRequest(() => this.client.getAllMids());
 
       const priceMap = new Map<string, number>();
 
@@ -688,7 +609,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
    * Uses market data if available, otherwise calculates from position data
    */
   private getCurrentPrice(
-    position: HyperliquidClearinghouseState["assetPositions"][0]["position"],
+    position: PerpPosition,
     marketPrices: Map<string, number>,
   ): number {
     // First try to get from market data (allMids endpoint)
@@ -698,7 +619,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
     }
 
     // Fallback: Estimate from position data
-    const entryPrice = new Decimal(position.entryPx);
+    const entryPrice = positionEntryPrice(position);
     const unrealizedPnl = new Decimal(position.unrealizedPnl || 0);
     const size = new Decimal(position.szi).abs();
 
@@ -726,17 +647,16 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
   /**
    * Fetch recent fills for volume calculation
    */
-  private async getRecentFills(
-    walletAddress: string,
-  ): Promise<HyperliquidUserFill[]> {
+  private async getRecentFills(walletAddress: string): Promise<UserFill[]> {
     // Get fills from last 7 days for volume calculation
     const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
 
-    const response = await this.makeRequest<HyperliquidUserFill[]>({
-      type: "userFillsByTime",
-      user: walletAddress,
-      startTime: sevenDaysAgo,
-    });
+    const response = await this.makeRequest(() =>
+      this.client.getUserFillsByTime({
+        user: walletAddress,
+        startTime: sevenDaysAgo,
+      }),
+    );
 
     return response || [];
   }
@@ -744,7 +664,7 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
   /**
    * Calculate trading statistics from fills
    */
-  private calculateTradingStats(fills: HyperliquidUserFill[]): {
+  private calculateTradingStats(fills: UserFill[]): {
     totalVolume: Decimal;
     totalFees: Decimal;
     tradeCount: number;
@@ -775,11 +695,11 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
   /**
    * Make HTTP request to Hyperliquid API with circuit breaker protection
    */
-  private async makeRequest<T>(body: HyperliquidApiRequest): Promise<T> {
+  private async makeRequest<T>(request: () => Promise<T>): Promise<T> {
     try {
       // Wrap the entire retry logic in the circuit breaker
       return await this.circuitBreaker.execute(async () => {
-        return await this.makeRequestWithRetry<T>(body);
+        return await this.makeRequestWithRetry<T>(request);
       });
     } catch (error) {
       // Enhance circuit breaker errors with more context
@@ -798,16 +718,19 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
   /**
    * Make HTTP request with retry logic
    */
-  private async makeRequestWithRetry<T>(
-    body: HyperliquidApiRequest,
-  ): Promise<T> {
+  private async makeRequestWithRetry<T>(request: () => Promise<T>): Promise<T> {
     let lastError: Error | null = null;
 
     for (let attempt = 1; attempt <= this.MAX_RETRIES; attempt++) {
       try {
-        const response = await this.axiosInstance.post<T>("/info", body);
-        return response.data;
-      } catch (error) {
+        return await request();
+      } catch (caught) {
+        // Keep the original transport error for retry decisions and callers.
+        const error =
+          caught instanceof HyperliquidApiError &&
+          axios.isAxiosError(caught.cause)
+            ? caught.cause
+            : caught;
         lastError = error instanceof Error ? error : new Error(String(error));
 
         if (axios.isAxiosError(error)) {
@@ -869,12 +792,13 @@ export class HyperliquidPerpsProvider implements IPerpsDataProvider {
     const startTime = since.getTime();
     const endTime = until.getTime();
 
-    const response = await this.makeRequest<HyperliquidUserFill[]>({
-      type: "userFillsByTime",
-      user: walletAddress,
-      startTime,
-      endTime,
-    });
+    const response = await this.makeRequest(() =>
+      this.client.getUserFillsByTime({
+        user: walletAddress,
+        startTime,
+        endTime,
+      }),
+    );
 
     if (!response || response.length === 0) {
       this.logger.debug(
